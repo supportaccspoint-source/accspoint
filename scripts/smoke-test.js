@@ -1,26 +1,26 @@
 'use strict';
 /*
  * AccsPoint end-to-end API smoke test.
- * Runs the real Express app against a fresh temporary SQLite database, so the development
- * database (accspoint.db) is never modified.  Usage:  npm test
+ * Runs the real Express app against an isolated PostgreSQL schema (accspoint_test) on the
+ * Neon database, so the production "public" schema is never modified.  Usage:  npm test
  */
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 
-const tmpDir = path.join(os.tmpdir(), 'accspoint-smoke-' + process.pid + '-' + Date.now());
-fs.mkdirSync(tmpDir, { recursive: true });
-const dbPath = path.join(tmpDir, 'smoke.db');
-
 process.env.NODE_ENV = 'test';
-process.env.ACCS_DB_PATH = dbPath;
+process.env.ACCS_PG_SCHEMA = process.env.ACCS_PG_SCHEMA || 'accspoint_test';
+process.env.ACCS_ALLOW_RESET = '1';
+if (!/_test$/.test(process.env.ACCS_PG_SCHEMA)) throw new Error('Test schema must end with _test.');
 process.env.SESSION_SECRET = 'smoke-test-session-secret-0123456789abcdef';
 process.env.ADMIN_PASSWORD = 'Admin!2026';
 process.env.DEMO_PASSWORD = 'Demo!2026';
 process.env.TRUST_PROXY = '0';
+// A wide chat rate-limit window keeps the 5-messages-then-429 check deterministic on a
+// remote database, where a request round trip can take longer than the 30 s production window.
+process.env.CHAT_RATE_WINDOW_MS = '600000';
 
 const { createApp } = require('../server');
-const { db } = require('../db/init');
+const { db, initDb } = require('../db/init');
 
 const DUPLICATE_TX_MESSAGE = 'This TX ID has already been claimed. Please paste your new deposit transaction ID.';
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
@@ -97,6 +97,8 @@ function makeClient(base) {
 }
 
 async function main() {
+  // Fresh test schema: tables are recreated and demo data reseeded.
+  await initDb({ force: true });
   const app = createApp();
   const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   const base = 'http://127.0.0.1:' + server.address().port;
@@ -574,11 +576,11 @@ async function main() {
     r = await admin.get('/api/admin/coupons?search=WELCOME10');
     S.welcomeCoupon = (r.data.coupons || [])[0];
     eq(S.welcomeCoupon.used_count, 43, 'coupon used_count incremented to 43');
-    const redemptionRow = db.prepare('SELECT * FROM coupon_redemptions WHERE order_id = ?').get(S.demoOrder.id);
+    const redemptionRow = await db.prepare('SELECT * FROM coupon_redemptions WHERE order_id = ?').get(S.demoOrder.id);
     ok(!!redemptionRow && redemptionRow.discount_cents === 104, 'coupon_redemptions row written with discount');
-    const orderKeyRows = db.prepare('SELECT * FROM order_keys WHERE order_id = ?').all(S.demoOrder.id);
+    const orderKeyRows = await db.prepare('SELECT * FROM order_keys WHERE order_id = ?').all(S.demoOrder.id);
     eq(orderKeyRows.length, 1, 'order_keys row written');
-    const pkRow = db.prepare('SELECT * FROM product_keys WHERE id = ?').get(orderKeyRows[0].product_key_id);
+    const pkRow = await db.prepare('SELECT * FROM product_keys WHERE id = ?').get(orderKeyRows[0].product_key_id);
     eq(pkRow.status, 'SOLD', 'product key marked SOLD');
     eq(pkRow.order_id, S.demoOrder.id, 'product key linked to order');
 
@@ -617,7 +619,7 @@ async function main() {
     r = await demo.post('/api/user/deposits', { network: 'USDT_TRC20', amount: 30, txHash: 'tx-smoke-unique-0001' });
     eq(r.status, 409, 'TXID duplicate check is case-insensitive across users');
     eq(r.data.error, DUPLICATE_TX_MESSAGE, 'lowercase duplicate returns exact message');
-    eq(db.prepare("SELECT COUNT(*) c FROM deposits WHERE LOWER(TRIM(tx_hash)) = 'tx-smoke-unique-0001'").get().c, 1, 'only one deposit row exists for that normalised TXID');
+    eq((await db.prepare("SELECT COUNT(*) c FROM deposits WHERE LOWER(TRIM(tx_hash)) = 'tx-smoke-unique-0001'").get()).c, 1, 'only one deposit row exists for that normalised TXID');
 
     r = await buyer1.post('/api/user/deposits', { network: 'USDT_BEP20', amount: '12.00', txHash: '0xSMOKEBEEF00000000000000000000000000000000000000000000000000000001' });
     eq(r.status, 201, 'second deposit (BEP20 $12) → 201');
@@ -736,8 +738,8 @@ async function main() {
     eq(r.status, 200, 'replace keys on order → 200');
     const newCanvaKey = r.data.order.keys[0].key_value;
     ok(newCanvaKey !== oldCanvaKey, 'replacement key differs from original');
-    const oldKeyRow = db.prepare('SELECT * FROM product_keys WHERE product_id = 4 AND value = ?').get(oldCanvaKey);
-    const newKeyRow = db.prepare('SELECT * FROM product_keys WHERE product_id = 4 AND value = ?').get(newCanvaKey);
+    const oldKeyRow = await db.prepare('SELECT * FROM product_keys WHERE product_id = 4 AND value = ?').get(oldCanvaKey);
+    const newKeyRow = await db.prepare('SELECT * FROM product_keys WHERE product_id = 4 AND value = ?').get(newCanvaKey);
     ok(oldKeyRow && oldKeyRow.status === 'HOLD', 'old key moved to HOLD');
     ok(newKeyRow && newKeyRow.status === 'SOLD' && newKeyRow.order_id === S.b1Order.id, 'new key marked SOLD and linked to order');
     r = await buyer1.get('/api/user/orders/' + S.b1Order.id);
@@ -864,7 +866,7 @@ async function main() {
     eq(r.status, 200, 'bulk delete mixed selection → 200');
     eq(r.data.changed, 1, 'only the non-SOLD key was deleted');
     eq(r.data.skipped, 1, 'SOLD key skipped');
-    ok(!!db.prepare('SELECT 1 FROM product_keys WHERE id = ?').get(soldKeyId), 'SOLD key still exists');
+    ok(!!await db.prepare('SELECT 1 FROM product_keys WHERE id = ?').get(soldKeyId), 'SOLD key still exists');
     r = await admin.post('/api/admin/keys/bulk', { action: 'nuke', ids: [1] });
     eq(r.status, 400, 'unknown bulk action rejected');
     r = await admin.post('/api/admin/keys/bulk', { action: 'hold', ids: [] });
@@ -1622,7 +1624,7 @@ async function main() {
     eq(r.data.settings.hero_stats.length, 4, 'content: all 4 hero stat cards persisted');
     eq(r.data.settings.hero_stats[1].mode, 'auto', 'content: hero stat 2 saved auto mode');
     eq(r.data.settings.hero_stats[3].enabled, false, 'content: hidden stat card saved disabled');
-    eq(db.prepare("SELECT value FROM settings WHERE key = 'hero_heading'").get().value, 'Fast keys,\nreal support.', 'content: hero heading stored in existing settings table');
+    eq((await db.prepare("SELECT value FROM settings WHERE key = 'hero_heading'").get()).value, 'Fast keys,\nreal support.', 'content: hero heading stored in existing settings table');
     r = await anon.get('/api/public/config');
     eq(r.data.content.hero.heading, 'Fast keys,\nreal support.', 'content: public config serves updated hero heading');
     eq(r.data.content.hero.stats.length, 4, 'content: public config serves updated hero stats');
@@ -1899,7 +1901,7 @@ async function main() {
     const pdateMs = new Date(wo.warranty_info.purchase_date).getTime();
     eq(Math.round((expMs - pdateMs) / 86400000), 730, 'content: expiry is purchase date + 730 days (not current date + something else)');
     ok(pdateMs >= beforePurchase - 2000 && pdateMs <= afterPurchase + 2000, 'content: order purchase_date matches actual purchase time');
-    const persistedUntil = db.prepare('SELECT warranty_until FROM orders WHERE id = ?').get(wo.id).warranty_until;
+    const persistedUntil = (await db.prepare('SELECT warranty_until FROM orders WHERE id = ?').get(wo.id)).warranty_until;
     ok(!!persistedUntil, 'content: orders.warranty_until persisted');
     eq(new Date(persistedUntil).toISOString(), new Date(wo.warranty_info.expiry).toISOString(), 'content: persisted warranty_until matches resolved expiry');
     ok(Math.abs(new Date(persistedUntil).getTime() - (pdateMs + 730 * 86400000)) < 1000, 'content: persisted warranty expiry derived from purchase date + product duration');
@@ -2056,8 +2058,9 @@ async function main() {
     eq(r.data.pending_deposits, 1, 'only seeded pending deposit remains');
     eq(r.data.pending_users, 1, 'only seeded pending user (Rafi) remains');
     eq(r.data.require_manual_approval, true, 'manual approval ON at the end');
-    eq(db.pragma('foreign_keys', { simple: true }), 1, 'SQLite foreign_keys ON');
-    eq(db.prepare('SELECT COUNT(*) c FROM (SELECT LOWER(TRIM(tx_hash)) t, COUNT(*) n FROM deposits GROUP BY t HAVING n > 1)').get().c, 0, 'no duplicate normalized tx hashes exist');
+    const fkCount = (await db.prepare("SELECT COUNT(*) c FROM pg_constraint WHERE contype = 'f' AND connamespace = current_schema()::regnamespace").get()).c;
+    ok(fkCount > 10, 'PostgreSQL foreign keys defined (' + fkCount + ')');
+    eq((await db.prepare('SELECT COUNT(*) c FROM (SELECT LOWER(TRIM(tx_hash)) t, COUNT(*) n FROM deposits GROUP BY LOWER(TRIM(tx_hash)) HAVING COUNT(*) > 1)').get()).c, 0, 'no duplicate normalized tx hashes exist');
 
     // =====================================================================
     section('Q. Special Deals: admin CRUD, storefront listing and server-validated deal checkout');
@@ -2152,7 +2155,7 @@ async function main() {
     eq(smokeDeal.is_featured, true, 'deals: featured stored');
     eq(smokeDeal.sort_order, -5, 'deals: display order stored');
     eq(smokeDeal.active, true, 'deals: active stored');
-    eq(db.prepare('SELECT COUNT(*) c FROM products WHERE name = ?').get('Special Deal Smoke Product').c, 1, 'deals: assignment did not duplicate product');
+    eq((await db.prepare('SELECT COUNT(*) c FROM products WHERE name = ?').get('Special Deal Smoke Product')).c, 1, 'deals: assignment did not duplicate product');
 
     // --- duplicate assignment blocked ---
     r = await admin.post('/api/admin/deals', { productId: dealProd.id, dealPrice: '10.00' });
@@ -2309,7 +2312,7 @@ async function main() {
       price: '20.00', dealPrice: '20.01', initialKeys: 'BAD-KEY-1'
     });
     eq(r.status, 400, 'deals-new: selling price above original rejected');
-    eq(db.prepare('SELECT COUNT(*) c FROM products WHERE name = ?').get('Bad Special Only Product').c, 0, 'deals-new: rejected create rolls back product');
+    eq((await db.prepare('SELECT COUNT(*) c FROM products WHERE name = ?').get('Bad Special Only Product')).c, 0, 'deals-new: rejected create rolls back product');
     r = await admin.post('/api/admin/deals', {
       mode: 'new', name: 'Missing Price Special Only', categoryName: 'Deal Only Smoke Category',
       price: '20.00', initialKeys: 'MISS-KEY-1'
@@ -2335,13 +2338,13 @@ async function main() {
     eq(specialOnlyDeal.is_featured, true, 'deals-new: featured status stored');
     eq(specialOnlyDeal.sort_order, -3, 'deals-new: display order stored');
     eq(specialOnlyDeal.active, true, 'deals-new: active status stored');
-    const specialOnlyRow = db.prepare('SELECT * FROM products WHERE id = ?').get(specialOnlyProductId);
+    const specialOnlyRow = await db.prepare('SELECT * FROM products WHERE id = ?').get(specialOnlyProductId);
     ok(!!specialOnlyRow, 'deals-new: product row created');
     eq(specialOnlyRow.is_special_only, 1, 'deals-new: product flagged is_special_only');
     eq(specialOnlyRow.is_active, 1, 'deals-new: active special product is active');
     eq(specialOnlyRow.discount_percent, 0, 'deals-new: marketplace discount column untouched (deal controls price)');
     eq(specialOnlyRow.price_cents, 8000, 'deals-new: product price holds reference price');
-    eq(db.prepare("SELECT COUNT(*) c FROM product_keys WHERE product_id = ? AND status = 'UNSOLD'").get(specialOnlyProductId).c, 2, 'deals-new: keys stored in inventory');
+    eq((await db.prepare("SELECT COUNT(*) c FROM product_keys WHERE product_id = ? AND status = 'UNSOLD'").get(specialOnlyProductId)).c, 2, 'deals-new: keys stored in inventory');
 
     // --- admin listing + existing-product selector excludes special-only orphans ---
     r = await admin.get('/api/admin/products/' + specialOnlyProductId);
@@ -2406,7 +2409,7 @@ async function main() {
     eq(specialOrder.balance_after_cents, 5001, 'deals-new: wallet balance after 5001');
     eq(specialOrder.keys.length, 1, 'deals-new: 1 key delivered');
     ok(/^ONLY-KEY-/.test(specialOrder.keys[0].key_value), 'deals-new: real key from special-only inventory delivered');
-    ok(!!db.prepare('SELECT warranty_until FROM orders WHERE id = ?').get(specialOrder.id).warranty_until, 'deals-new: warranty expiry persisted on order');
+    ok(!!(await db.prepare('SELECT warranty_until FROM orders WHERE id = ?').get(specialOrder.id)).warranty_until, 'deals-new: warranty expiry persisted on order');
     ok(!!specialOrder.warranty_info, 'deals-new: serialized order carries resolved warranty info');
     r = await admin.get('/api/admin/products/' + specialOnlyProductId + '/keys');
     eq(r.data.counts.SOLD, 1, 'deals-new: sold key marked SOLD');
@@ -2424,7 +2427,7 @@ async function main() {
     eq(r.data.deal.discount_badge, 'SPECIAL OFFER', 'deals-new: custom badge updated');
     eq(r.data.deal.active, false, 'deals-new: special-only deal deactivated');
     eq(r.data.deal.is_special_only, true, 'deals-new: update preserves is_special_only');
-    eq(db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId).is_active, 0, 'deals-new: deactivating deal hides special-only product');
+    eq((await db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId)).is_active, 0, 'deals-new: deactivating deal hides special-only product');
     r = await anon.get('/api/public/deals');
     ok(!r.data.products.some((p) => p.product_id === specialOnlyProductId), 'deals-new: inactive special-only product hidden from public deals');
     r = await anon.get('/api/public/products/special-only-smoke-product');
@@ -2435,7 +2438,7 @@ async function main() {
     eq(r.status, 200, 'deals-new: reactivate special-only deal → 200');
     eq(r.data.deal.deal_price_cents, 3999, 'deals-new: reactivate preserves new price');
     eq(r.data.deal.discount_badge, 'SPECIAL OFFER', 'deals-new: reactivate preserves custom badge');
-    eq(db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId).is_active, 1, 'deals-new: reactivating deal restores product visibility');
+    eq((await db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId)).is_active, 1, 'deals-new: reactivating deal restores product visibility');
     r = await anon.get('/api/public/deals');
     const pubSpecial2 = r.data.products.find((p) => p.product_id === specialOnlyProductId);
     ok(!!pubSpecial2 && pubSpecial2.deal_price_cents === 3999 && pubSpecial2.discount_badge === 'SPECIAL OFFER', 'deals-new: reactivated special-only deal shows updated price/badge');
@@ -2449,7 +2452,7 @@ async function main() {
     eq(r.status, 200, 'deals-new: delete special-only deal with history → 200');
     eq(r.data.product_deleted, false, 'deals-new: product with history not deleted');
     eq(r.data.hidden_for_history, true, 'deals-new: product with history hidden instead');
-    eq(db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId).is_active, 0, 'deals-new: history product deactivated');
+    eq((await db.prepare('SELECT is_active FROM products WHERE id = ?').get(specialOnlyProductId)).is_active, 0, 'deals-new: history product deactivated');
     r = await demo.get('/api/user/orders/' + specialOrder.id);
     eq(r.status, 200, 'deals-new: past order survives special-only deal delete');
     eq(r.data.order.unit_price_cents, 4999, 'deals-new: past order price preserved');
@@ -2467,9 +2470,9 @@ async function main() {
     r = await admin.del('/api/admin/deals/' + delOnlyDeal.id);
     eq(r.status, 200, 'deals-new: delete unused special-only product → 200');
     eq(r.data.product_deleted, true, 'deals-new: unused special-only product deleted');
-    eq(db.prepare('SELECT COUNT(*) c FROM products WHERE id = ?').get(delOnlyPid).c, 0, 'deals-new: product row removed');
-    eq(db.prepare('SELECT COUNT(*) c FROM special_deals WHERE id = ?').get(delOnlyDeal.id).c, 0, 'deals-new: deal row removed');
-    eq(db.prepare('SELECT COUNT(*) c FROM product_keys WHERE product_id = ?').get(delOnlyPid).c, 0, 'deals-new: unsold keys removed with product');
+    eq((await db.prepare('SELECT COUNT(*) c FROM products WHERE id = ?').get(delOnlyPid)).c, 0, 'deals-new: product row removed');
+    eq((await db.prepare('SELECT COUNT(*) c FROM special_deals WHERE id = ?').get(delOnlyDeal.id)).c, 0, 'deals-new: deal row removed');
+    eq((await db.prepare('SELECT COUNT(*) c FROM product_keys WHERE product_id = ?').get(delOnlyPid)).c, 0, 'deals-new: unsold keys removed with product');
     r = await admin.del('/api/admin/deals/' + delOnlyDeal.id);
     eq(r.status, 404, 'deals-new: deleting removed special-only deal → 404');
 
@@ -2485,9 +2488,8 @@ async function main() {
     failures.push('UNEXPECTED: ' + (err && err.message || err));
   } finally {
     await new Promise((resolve) => server.close(resolve));
-    try { db.close(); } catch (_) {}
+    try { await db.close(); } catch (_) {}
     for (const f of (S.uploadedFiles || [])) { try { fs.unlinkSync(path.join(__dirname, '..', 'uploads', f)); } catch (_) {} }
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
 
   console.log('\n==================================================');
@@ -2501,4 +2503,7 @@ async function main() {
   }
 }
 
-main();
+main().catch((err) => {
+  console.error('Smoke test failed to start:', err && err.stack || err);
+  process.exitCode = 1;
+});

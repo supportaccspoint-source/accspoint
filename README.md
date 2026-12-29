@@ -1,24 +1,24 @@
 # AccsPoint — Digital Accounts, Keys & Subscriptions Marketplace
 
-A production-ready rebuild of the AccsPoint single-file prototype: **Node.js + Express + SQLite** backend with a
-server-rendered SPA shell and a modular vanilla-JS frontend. Every flow in the storefront, customer dashboard,
-crypto deposit wizard and admin console is backed by real APIs and SQLite tables.
+A production-ready rebuild of the AccsPoint single-file prototype: **Node.js + Express + PostgreSQL (Neon)** backend
+with a server-rendered SPA shell and a modular vanilla-JS frontend. Every flow in the storefront, customer dashboard,
+crypto deposit wizard and admin console is backed by real APIs and PostgreSQL tables.
 
 ---
 
 ## Quick start
 
-Requirements: **Node.js 18.18+** (tested on Node 24) and npm. A prebuilt C++ toolchain is only needed if a
-`better-sqlite3` prebuilt binary is unavailable for your platform.
+Requirements: **Node.js 18.18+** (tested on Node 24), npm and a PostgreSQL database (Neon).
 
 ```bash
 npm install          # installs runtime + dev dependencies
-npm run init         # creates accspoint.db, applies schema and seeds demo data (fresh reset)
+cp .env.example .env # then set DATABASE_URL to your Neon connection string
+npm run init         # creates the tables and seeds demo data when the database is empty
 npm start            # starts on http://localhost:3000 (this workspace's .env sets PORT=3100 → http://localhost:3100)
 ```
 
-On first boot the server also auto-creates and seeds the database if it does not exist and writes a `.env` with a
-random `SESSION_SECRET` when one is missing. Copy `.env.example` to `.env` to configure it yourself.
+On first boot the server also creates missing tables, seeds an empty database, and writes a `.env` with a random
+`SESSION_SECRET` when one is missing.
 
 Useful scripts:
 
@@ -26,11 +26,12 @@ Useful scripts:
 | --- | --- |
 | `npm start` | Run the production server (`node server.js`) |
 | `npm run dev` | Run with `node --watch` for auto-restart on backend edits |
-| `npm run init` | Drop, recreate and re-seed `accspoint.db` (`node db/init.js --reset`) |
-| `npm run seed` | Create + seed the database only if it is empty |
+| `npm run init` | Create missing tables and seed demo data when empty |
+| `npm run seed` | Same as `init` (seeds only when the database is empty) |
+| `npm run migrate` | Copy every row from the old SQLite file into PostgreSQL, then verify it |
 | `npm run build:css` | Recompile Tailwind (`src/input.css` → `public/css/app.css`, minified) |
 | `npm run watch:css` | Recompile Tailwind on change while editing frontend classes |
-| `npm test` | Run the end-to-end API smoke test suite (1244 assertions, isolated temp DB) |
+| `npm test` | Run the end-to-end API smoke test suite (1244 assertions, isolated `accspoint_test` schema) |
 
 > The frontend is plain ES2020 JavaScript loaded as ordered `<script>` tags from `public/index.html` (no bundler).
 > If you add new Tailwind utility classes in JS, run `npm run build:css` so they end up in `public/css/app.css`.
@@ -44,7 +45,11 @@ Useful scripts:
 | `PORT` | `3000` | HTTP port |
 | `NODE_ENV` | `development` | `production` enables `Secure` session cookies and HSTS/CSP upgrades |
 | `SESSION_SECRET` | auto-generated | Signs the HttpOnly `ap_sid` session cookie |
-| `ACCS_DB_PATH` | `./accspoint.db` | SQLite database file path |
+| `DATABASE_URL` | — | PostgreSQL (Neon) connection string, keep `sslmode=require` |
+| `ACCS_PG_SCHEMA` | `public` | PostgreSQL schema used by the app (tests use `accspoint_test`) |
+| `PG_POOL_MAX` | `10` | Maximum pooled PostgreSQL connections |
+| `ACCS_SQLITE_PATH` | `./accspoint.db` | Old SQLite file, read by the migration script only |
+| `ACCS_ALLOW_RESET` | unset | Guards `node db/init.js --reset` (needs a `_test`/`_dev` schema) |
 | `ADMIN_PASSWORD` | `Admin!2026` | Seeded SUPER_ADMIN password (seed time only) |
 | `DEMO_PASSWORD` | `Demo!2026` | Seeded demo buyer password (seed time only) |
 | `GOOGLE_CLIENT_ID` | — | Google Identity Services client ID (also configurable in Admin → Settings) |
@@ -172,7 +177,7 @@ live support chat.
 
 - **No key leakage** — `UNSOLD` key values are never selected or serialised by any public endpoint.
 - **Server-side pricing** — prices, discounts, coupons, totals and balances are always recomputed on the server.
-- **Atomic checkout** — `BEGIN IMMEDIATE` transaction: stock check → coupon re-validation → balance check/debit →
+- **Atomic checkout** — single database transaction with row locks (`SELECT … FOR UPDATE`): stock check → coupon re-validation → balance check/debit →
   mark keys SOLD + write `order_keys` → increment coupon usage + `coupon_redemptions` → notification + audit → commit
   (any failure rolls back everything, including balance and stock). Deposit approval, refunds and key replacement are
   atomic too.
@@ -197,27 +202,61 @@ live support chat.
   self-hosted scripts plus inline for sandboxed previews/GA/GTM/Meta.
 - **Uploads** — validated by MIME + extension + magic bytes; images PNG/JPG/WEBP/GIF ≤ 2 MB, key files TXT/CSV
   ≤ 500 KB; stored as files in `uploads/`, never base64 in SQLite.
-- **SQLite** — prepared statements everywhere, `PRAGMA foreign_keys = ON`, WAL mode, CHECK constraints and unique
-  indexes (including `deposits(LOWER(TRIM(tx_hash)))`).
+- **PostgreSQL** — parameterised queries everywhere, foreign keys, CHECK constraints and unique indexes (including
+  `deposits(LOWER(TRIM(tx_hash)))` and case-insensitive `users(LOWER(email))` / `coupons(LOWER(code))`).
 
 ---
 
 ## Database
 
-`db/schema.js` defines 25 tables and is applied idempotently by `db/init.js` (with additive column migrations that
-preserve existing data):
+`db/schema.pg.sql` defines 27 PostgreSQL tables and is applied idempotently by `db/init.js` (`CREATE TABLE IF NOT
+EXISTS` plus additive `ADD COLUMN IF NOT EXISTS`):
 `users`, `sessions`, `categories`, `subcategories`, `products`, `product_keys`, `orders`, `order_keys`,
 `coupons`, `coupon_redemptions`, `special_deals`, `crypto_wallets`, `deposits`, `tickets`, `ticket_messages`, `chat_threads`,
 `chat_messages`, `chat_reads`, `notifications`, `blog_posts`, `auctions`, `bids`, `notices` (`top_bar`,
-`community_popup`), `audit_logs`, `settings` (including admin-managed content keys stored as flat settings).
+`community_popup`), `audit_logs`, `settings` (including admin-managed content keys stored as flat settings),
+`pages` (storefront Pages Manager) and `password_reset_tokens`.
 Existing databases are migrated in place, including the additive `products.is_special_only` column (default 0)
 used to isolate Special Deals-only products; on first upgrade, products that already had a discount are backfilled
 once into `special_deals` without touching the products table, and the retired `Auctions` footer link is removed
 from stored footer navigation settings.
 
-Money is stored as integer **cents**; timestamps are ISO-8601 UTC strings. `db/seed.js` recreates the prototype's
+Money is stored as integer **cents**; timestamps are ISO-8601 UTC strings; 0/1 flags stay integer columns with
+`CHECK (col IN (0,1))` so existing truthiness checks keep working. `db/seed.js` recreates the prototype's
 demo catalogue (6 products with keys, 7 crypto wallets, coupons `WELCOME10` / `FLAT5`, orders, deposits, auctions,
 tickets, blog posts, notices, CMS pages and audit history).
+
+---
+
+## Migrate the old SQLite data to PostgreSQL
+
+The application no longer reads SQLite. `scripts/migrate-sqlite-to-pg.js` copies the old data once (and can be
+run again safely) into Neon.
+
+```bash
+# 1. Put the Neon connection string in .env
+#    DATABASE_URL=postgresql://...neon.tech/neondb?sslmode=require
+# 2. Copy a backup and inspect what would be copied (no writes)
+npm run migrate -- --dry-run
+# 3. Copy the rows and verify
+npm run migrate
+```
+
+What the script does:
+
+1. Opens `accspoint.db` **read only** and copies it to `backups/accspoint-sqlite-<timestamp>.db`.
+2. Runs the PostgreSQL schema with `CREATE TABLE IF NOT EXISTS` (never drops or overwrites a table).
+3. Inserts every row in dependency order (users → categories → products → orders → keys → deals → deposits → tickets
+   → chat → pages), with `INSERT … ON CONFLICT DO NOTHING`, so a second run adds no duplicates and existing rows
+   are never changed.
+4. Moves each identity sequence past the highest imported id, so new inserts do not collide.
+5. Verifies row counts per table, every SQLite primary key, foreign-key orphans, duplicate e-mails and password hashes,
+   and prints a table. A mismatch exits with code 1.
+
+Options: `--source=path/to.db`, `--schema=public`, `--verify-only`, `--no-backup`, `--chunk=200`.
+
+Rollback: the old `accspoint.db` file and the copy in `backups/` are untouched, so you can point a previous build
+back at them at any time.
 
 ---
 
@@ -235,9 +274,12 @@ tickets, blog posts, notices, CMS pages and audit history).
 
 ```
 server.js                 Express app factory + boot, CSP/helmet, CSRF, static, page guards
-db/schema.js              25-table SQLite schema (FKs ON, constraints, indexes)
+db/schema.pg.sql          PostgreSQL schema (FKs, constraints, indexes, identity keys)
+db/schema.js              Loads schema.pg.sql
+db/schema.sqlite.sql      Original SQLite schema (reference only)
+db/pg.js                  pg pool, async db.prepare().get/all/run, transactions, SQL translation
 db/seed.js                Demo data (prototype content)
-db/init.js                Migration/seed entry (--reset supported, ACCS_DB_PATH aware)
+db/init.js                Schema + seed entry (guarded --reset)
 lib/                      util, settings, content, audit, pricing, deals, auth, upload, limits, chat
 routes/auth.js            captcha, register, login, google, logout, me
 routes/public.js          config, products, categories, wallets, deals, auctions, blog, pages, contact
@@ -246,7 +288,8 @@ routes/admin/             index, reports, catalog, commerce, deals, community, s
 public/                   index.html, css/app.css, js/*.js (18 modules), vendor/, fonts/, favicon.svg
 src/input.css             Tailwind layers + .btn/.input/.label/.badge component classes
 uploads/                  Validated runtime uploads (images + key text imports source files are not kept)
-scripts/smoke-test.js     End-to-end API test suite (temp DB, cleans up uploads)
+scripts/smoke-test.js     End-to-end API test suite (isolated PostgreSQL schema)
+scripts/migrate-sqlite-to-pg.js  One-way, repeatable SQLite → PostgreSQL data migration
 accspoint_digital_accounts_keys_subscriptions (2).html   Original prototype (reference only)
 ```
 
@@ -258,7 +301,7 @@ accspoint_digital_accounts_keys_subscriptions (2).html   Original prototype (ref
 npm test
 ```
 
-The smoke suite boots the real Express app against a throwaway SQLite file, then exercises 1244 assertions across
+The smoke suite boots the real Express app against an isolated PostgreSQL schema (`accspoint_test`), then exercises 1244 assertions across
 public pages, CSRF, CAPTCHA one-time behaviour, registration/approval, role guards, login, admin overview/reports,
 user management, deposits (including exact duplicate-TXID handling and atomic approval), wallets, coupons, atomic
 checkout rollbacks, refunds, key replacement, warranty tickets, product/key/category bulk operations, uploads,
@@ -280,5 +323,6 @@ Uploaded test files are removed automatically.
 - Set `NODE_ENV=production`, a strong `SESSION_SECRET`, and `TRUST_PROXY=1` behind TLS-terminating reverse proxy.
 - Change the seeded admin password (Admin → Settings) and demo passwords before going live, or start from a fresh
   database and delete demo accounts.
-- Persist `accspoint.db` (plus `-wal`/`-shm`) and `uploads/` on durable storage; schedule backups.
+- Keep `DATABASE_URL` in the environment only; never commit it. Use a pooled Neon connection string.
+- Persist `uploads/` on durable storage; Neon keeps the database durable and backed up.
 - Configure Google Client ID and tracking IDs from Admin → Settings.

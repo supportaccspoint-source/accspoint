@@ -4,7 +4,7 @@ const { audit } = require('../../lib/audit');
 const { productPricing } = require('../../lib/pricing');
 const { DEAL_SELECT, serializeAdminDeal } = require('../../lib/deals');
 const { validateProductPayload, parseKeyInput, insertProduct } = require('../../lib/products');
-const { HttpError, nowIso, cleanStr, parseBool, toCents, money } = require('../../lib/util');
+const { HttpError, nowIso, cleanStr, parseBool, toCents, money, wrap } = require('../../lib/util');
 
 function pick(body, camel, snake) {
   if (body[camel] !== undefined) return body[camel];
@@ -47,15 +47,15 @@ function parseDealPrice(body, product, fallback) {
 function makeDealsRouter({ db }) {
   const router = express.Router();
 
-  function listCandidates() {
-    const rows = db.prepare(`
+  async function listCandidates() {
+    const rows = await db.prepare(`
       SELECT p.id, p.name, p.slug, p.emoji, p.image_url, p.price_cents, p.discount_percent, p.is_active,
              c.name AS category_name,
              (SELECT COUNT(*) FROM product_keys k WHERE k.product_id = p.id AND k.status = 'UNSOLD') AS stock
       FROM products p
       JOIN categories c ON c.id = p.category_id
       WHERE p.is_special_only = 0 AND NOT EXISTS (SELECT 1 FROM special_deals d WHERE d.product_id = p.id)
-      ORDER BY p.name COLLATE NOCASE ASC, p.id ASC
+      ORDER BY LOWER(p.name) ASC, p.id ASC
     `).all();
     return rows.map((r) => {
       const pr = productPricing(r.price_cents, r.discount_percent);
@@ -75,27 +75,25 @@ function makeDealsRouter({ db }) {
     });
   }
 
-  function dealRow(id) {
+  async function dealRow(id) {
     return db.prepare(DEAL_SELECT + ' WHERE d.id = ?').get(Number(id));
   }
 
-  router.get('/deals', (req, res, next) => {
-    try {
-      const rows = db.prepare(DEAL_SELECT + ' ORDER BY d.is_featured DESC, d.sort_order ASC, d.id ASC').all();
-      res.json({ deals: rows.map(serializeAdminDeal), available_products: listCandidates() });
-    } catch (e) { next(e); }
-  });
+  router.get('/deals', wrap(async (req, res) => {
+    const rows = await db.prepare(DEAL_SELECT + ' ORDER BY d.is_featured DESC, d.sort_order ASC, d.id ASC').all();
+    res.json({ deals: rows.map(serializeAdminDeal), available_products: await listCandidates() });
+  }));
 
-  function createSpecialProduct(body, req) {
+  async function createSpecialProduct(body, req) {
     const now = nowIso();
     const dealActive = body.active !== undefined ? (parseBool(body.active) ? 1 : 0) : (body.isActive !== undefined ? (parseBool(body.isActive) ? 1 : 0) : 1);
     const productInput = { ...body, isActive: !!dealActive };
-    const create = db.transaction(() => {
-      const data = validateProductPayload(db, productInput, null, null);
+    const create = db.transaction(async () => {
+      const data = await validateProductPayload(db, productInput, null, null);
       data.is_active = dealActive;
       const initialKeys = parseKeyInput(body.initialKeys || body.keys || '');
-      const out = insertProduct(db, data, { isSpecialOnly: true, now, initialKeys });
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(out.id);
+      const out = await insertProduct(db, data, { isSpecialOnly: true, now, initialKeys });
+      const product = await db.prepare('SELECT * FROM products WHERE id = ?').get(out.id);
       const dealPrice = parseDealPrice(body, product, undefined);
       const title = cleanStr(body.title, 160);
       const description = cleanMultiline(body.description, 600);
@@ -103,126 +101,120 @@ function makeDealsRouter({ db }) {
       const discountBadge = cleanStr(badgeRaw, 40);
       const isFeatured = parseBool(pick(body, 'isFeatured', 'is_featured')) ? 1 : 0;
       const sortOrder = parseSortOrder(pick(body, 'sortOrder', 'sort_order'), 0);
-      const dealId = db.prepare(`INSERT INTO special_deals (product_id, title, description, deal_price_cents, discount_badge, is_featured, sort_order, active, created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(out.id, title, description, dealPrice, discountBadge, isFeatured, sortOrder, dealActive, now, now).lastInsertRowid;
-      audit(db, req, 'PRODUCT_CREATE', { target: 'PRODUCT:' + out.id, details: { name: data.name, price_cents: data.price_cents, special_only: true, keys_added: out.keys_added } });
-      audit(db, req, 'DEAL_CREATE', { target: 'PRODUCT:' + out.id, details: { deal_id: dealId, product_id: out.id, new_product: true, deal_price_cents: dealPrice, active: !!dealActive, is_featured: !!isFeatured } });
+      const dealId = (await db.prepare(`INSERT INTO special_deals (product_id, title, description, deal_price_cents, discount_badge, is_featured, sort_order, active, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(out.id, title, description, dealPrice, discountBadge, isFeatured, sortOrder, dealActive, now, now)).lastInsertRowid;
+      await audit(db, req, 'PRODUCT_CREATE', { target: 'PRODUCT:' + out.id, details: { name: data.name, price_cents: data.price_cents, special_only: true, keys_added: out.keys_added } });
+      await audit(db, req, 'DEAL_CREATE', { target: 'PRODUCT:' + out.id, details: { deal_id: dealId, product_id: out.id, new_product: true, deal_price_cents: dealPrice, active: !!dealActive, is_featured: !!isFeatured } });
       return { dealId, productId: out.id, keys_added: out.keys_added };
     });
     return create();
   }
 
-  router.post('/deals', (req, res, next) => {
-    try {
-      const body = req.body || {};
-      const mode = String(body.mode || body.productMode || '').toLowerCase();
-      if (mode === 'new' || mode === 'new_product' || mode === 'create_new' || body.newProduct === true) {
-        const out = createSpecialProduct(body, req);
-        res.status(201).json({
-          deal: serializeAdminDeal(dealRow(out.dealId)),
-          product_id: out.productId,
-          keys_added: out.keys_added,
-          message: 'New Special Deals product created.' + (out.keys_added ? ' ' + out.keys_added + ' key(s) added.' : '')
-        });
-        return;
-      }
-      const productId = Number(body.productId !== undefined ? body.productId : body.product_id);
-      if (!Number.isInteger(productId) || productId <= 0) throw new HttpError(400, 'Choose a product to add to Special Deals.');
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
-      if (!product) throw new HttpError(404, 'Product not found.');
-      if (product.is_special_only) throw new HttpError(400, 'Special Deals-only products cannot be assigned as existing Marketplace products.');
-      if (db.prepare('SELECT id FROM special_deals WHERE product_id = ?').get(productId)) {
-        throw new HttpError(409, 'This product is already in Special Deals. Edit the existing deal instead.');
-      }
-      const dealPrice = parseDealPrice(body, product, undefined);
-      const title = cleanStr(body.title, 160);
-      const description = cleanMultiline(body.description, 600);
-      const badgeRaw = pick(body, 'discountBadge', 'discount_badge');
-      const discountBadge = cleanStr(badgeRaw, 40);
-      const isFeatured = parseBool(pick(body, 'isFeatured', 'is_featured')) ? 1 : 0;
-      const sortOrder = parseSortOrder(pick(body, 'sortOrder', 'sort_order'), 0);
-      const active = body.active === undefined ? 1 : (parseBool(body.active) ? 1 : 0);
-      const now = nowIso();
-      const id = db.prepare(`INSERT INTO special_deals (product_id, title, description, deal_price_cents, discount_badge, is_featured, sort_order, active, created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(productId, title, description, dealPrice, discountBadge, isFeatured, sortOrder, active, now, now).lastInsertRowid;
-      audit(db, req, 'DEAL_CREATE', { target: 'PRODUCT:' + productId, details: { deal_id: id, product_id: productId, deal_price_cents: dealPrice, active: !!active, is_featured: !!isFeatured } });
-      res.status(201).json({ deal: serializeAdminDeal(dealRow(id)), message: 'Product added to Special Deals.' });
-    } catch (e) { next(e); }
-  });
-
-  function updateDeal(req, res, next) {
-    try {
-      const id = Number(req.params.id);
-      const existing = Number.isInteger(id) && id > 0 ? db.prepare('SELECT * FROM special_deals WHERE id = ?').get(id) : null;
-      if (!existing) throw new HttpError(404, 'Special deal not found.');
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
-      if (!product) throw new HttpError(404, 'The original product for this deal no longer exists.');
-      const body = req.body || {};
-      const dealPrice = parseDealPrice(body, product, existing.deal_price_cents);
-      const title = body.title !== undefined ? cleanStr(body.title, 160) : existing.title;
-      const description = body.description !== undefined ? cleanMultiline(body.description, 600) : existing.description;
-      const badgeRaw = pick(body, 'discountBadge', 'discount_badge');
-      const discountBadge = badgeRaw !== undefined ? cleanStr(badgeRaw, 40) : existing.discount_badge;
-      const featuredRaw = pick(body, 'isFeatured', 'is_featured');
-      const isFeatured = featuredRaw !== undefined ? (parseBool(featuredRaw) ? 1 : 0) : existing.is_featured;
-      const sortRaw = pick(body, 'sortOrder', 'sort_order');
-      const sortOrder = sortRaw !== undefined ? parseSortOrder(sortRaw, existing.sort_order) : existing.sort_order;
-      const active = body.active !== undefined ? (parseBool(body.active) ? 1 : 0) : existing.active;
-      const now = nowIso();
-      const updateDealTx = db.transaction(() => {
-        db.prepare(`UPDATE special_deals SET title = ?, description = ?, deal_price_cents = ?, discount_badge = ?, is_featured = ?, sort_order = ?, active = ?, updated_at = ? WHERE id = ?`)
-          .run(title, description, dealPrice, discountBadge, isFeatured, sortOrder, active, now, id);
-        if (product.is_special_only) {
-          db.prepare('UPDATE products SET is_active = ?, updated_at = ? WHERE id = ?').run(active ? 1 : 0, now, product.id);
-        }
-          audit(db, req, 'DEAL_UPDATE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, deal_price_cents: dealPrice, active: !!active, sort_order: sortOrder, is_featured: !!isFeatured } });
+  router.post('/deals', wrap(async (req, res) => {
+    const body = req.body || {};
+    const mode = String(body.mode || body.productMode || '').toLowerCase();
+    if (mode === 'new' || mode === 'new_product' || mode === 'create_new' || body.newProduct === true) {
+      const out = await createSpecialProduct(body, req);
+      res.status(201).json({
+        deal: serializeAdminDeal(await dealRow(out.dealId)),
+        product_id: out.productId,
+        keys_added: out.keys_added,
+        message: 'New Special Deals product created.' + (out.keys_added ? ' ' + out.keys_added + ' key(s) added.' : '')
       });
-      updateDealTx();
-      res.json({ deal: serializeAdminDeal(dealRow(id)), message: 'Special deal updated.' });
-    } catch (e) { next(e); }
-  }
+      return;
+    }
+    const productId = Number(body.productId !== undefined ? body.productId : body.product_id);
+    if (!Number.isInteger(productId) || productId <= 0) throw new HttpError(400, 'Choose a product to add to Special Deals.');
+    const product = await db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
+    if (!product) throw new HttpError(404, 'Product not found.');
+    if (product.is_special_only) throw new HttpError(400, 'Special Deals-only products cannot be assigned as existing Marketplace products.');
+    if (await db.prepare('SELECT id FROM special_deals WHERE product_id = ?').get(productId)) {
+      throw new HttpError(409, 'This product is already in Special Deals. Edit the existing deal instead.');
+    }
+    const dealPrice = parseDealPrice(body, product, undefined);
+    const title = cleanStr(body.title, 160);
+    const description = cleanMultiline(body.description, 600);
+    const badgeRaw = pick(body, 'discountBadge', 'discount_badge');
+    const discountBadge = cleanStr(badgeRaw, 40);
+    const isFeatured = parseBool(pick(body, 'isFeatured', 'is_featured')) ? 1 : 0;
+    const sortOrder = parseSortOrder(pick(body, 'sortOrder', 'sort_order'), 0);
+    const active = body.active === undefined ? 1 : (parseBool(body.active) ? 1 : 0);
+    const now = nowIso();
+    const id = (await db.prepare(`INSERT INTO special_deals (product_id, title, description, deal_price_cents, discount_badge, is_featured, sort_order, active, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(productId, title, description, dealPrice, discountBadge, isFeatured, sortOrder, active, now, now)).lastInsertRowid;
+    await audit(db, req, 'DEAL_CREATE', { target: 'PRODUCT:' + productId, details: { deal_id: id, product_id: productId, deal_price_cents: dealPrice, active: !!active, is_featured: !!isFeatured } });
+    res.status(201).json({ deal: serializeAdminDeal(await dealRow(id)), message: 'Product added to Special Deals.' });
+  }));
+
+  const updateDeal = wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) && id > 0 ? await db.prepare('SELECT * FROM special_deals WHERE id = ?').get(id) : null;
+    if (!existing) throw new HttpError(404, 'Special deal not found.');
+    const product = await db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
+    if (!product) throw new HttpError(404, 'The original product for this deal no longer exists.');
+    const body = req.body || {};
+    const dealPrice = parseDealPrice(body, product, existing.deal_price_cents);
+    const title = body.title !== undefined ? cleanStr(body.title, 160) : existing.title;
+    const description = body.description !== undefined ? cleanMultiline(body.description, 600) : existing.description;
+    const badgeRaw = pick(body, 'discountBadge', 'discount_badge');
+    const discountBadge = badgeRaw !== undefined ? cleanStr(badgeRaw, 40) : existing.discount_badge;
+    const featuredRaw = pick(body, 'isFeatured', 'is_featured');
+    const isFeatured = featuredRaw !== undefined ? (parseBool(featuredRaw) ? 1 : 0) : existing.is_featured;
+    const sortRaw = pick(body, 'sortOrder', 'sort_order');
+    const sortOrder = sortRaw !== undefined ? parseSortOrder(sortRaw, existing.sort_order) : existing.sort_order;
+    const active = body.active !== undefined ? (parseBool(body.active) ? 1 : 0) : existing.active;
+    const now = nowIso();
+    const updateDealTx = db.transaction(async () => {
+      await db.prepare(`UPDATE special_deals SET title = ?, description = ?, deal_price_cents = ?, discount_badge = ?, is_featured = ?, sort_order = ?, active = ?, updated_at = ? WHERE id = ?`)
+        .run(title, description, dealPrice, discountBadge, isFeatured, sortOrder, active, now, id);
+      if (product.is_special_only) {
+        await db.prepare('UPDATE products SET is_active = ?, updated_at = ? WHERE id = ?').run(active ? 1 : 0, now, product.id);
+      }
+      await audit(db, req, 'DEAL_UPDATE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, deal_price_cents: dealPrice, active: !!active, sort_order: sortOrder, is_featured: !!isFeatured } });
+    });
+    await updateDealTx();
+    res.json({ deal: serializeAdminDeal(await dealRow(id)), message: 'Special deal updated.' });
+  });
 
   router.put('/deals/:id', updateDeal);
   router.patch('/deals/:id', updateDeal);
 
-  router.delete('/deals/:id', (req, res, next) => {
-    try {
-      const id = Number(req.params.id);
-      const existing = Number.isInteger(id) && id > 0
-        ? db.prepare('SELECT d.id, d.product_id, p.name, p.is_special_only FROM special_deals d JOIN products p ON p.id = d.product_id WHERE d.id = ?').get(id)
-        : null;
-      if (!existing) throw new HttpError(404, 'Special deal not found.');
-      let productDeleted = false;
-      let hiddenForHistory = false;
-      const remove = db.transaction(() => {
-        if (existing.is_special_only) {
-          const orders = db.prepare('SELECT COUNT(*) c FROM orders WHERE product_id = ?').get(existing.product_id).c;
-          const sold = db.prepare("SELECT COUNT(*) c FROM product_keys WHERE product_id = ? AND status = 'SOLD'").get(existing.product_id).c;
-          if (orders > 0 || sold > 0) {
-            db.prepare('DELETE FROM special_deals WHERE id = ?').run(id);
-            db.prepare('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?').run(nowIso(), existing.product_id);
-            hiddenForHistory = true;
-            audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id, special_only: true, hidden_for_history: true } });
-            return;
-          }
-          db.prepare('DELETE FROM products WHERE id = ?').run(existing.product_id);
-          productDeleted = true;
-          audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id, special_only: true, product_deleted: true } });
-          audit(db, req, 'PRODUCT_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { name: existing.name, special_only: true } });
+  router.delete('/deals/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) && id > 0
+      ? await db.prepare('SELECT d.id, d.product_id, p.name, p.is_special_only FROM special_deals d JOIN products p ON p.id = d.product_id WHERE d.id = ?').get(id)
+      : null;
+    if (!existing) throw new HttpError(404, 'Special deal not found.');
+    let productDeleted = false;
+    let hiddenForHistory = false;
+    const remove = db.transaction(async () => {
+      if (existing.is_special_only) {
+        const orders = (await db.prepare('SELECT COUNT(*) c FROM orders WHERE product_id = ?').get(existing.product_id)).c;
+        const sold = (await db.prepare("SELECT COUNT(*) c FROM product_keys WHERE product_id = ? AND status = 'SOLD'").get(existing.product_id)).c;
+        if (orders > 0 || sold > 0) {
+          await db.prepare('DELETE FROM special_deals WHERE id = ?').run(id);
+          await db.prepare('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?').run(nowIso(), existing.product_id);
+          hiddenForHistory = true;
+          await audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id, special_only: true, hidden_for_history: true } });
           return;
         }
-        db.prepare('DELETE FROM special_deals WHERE id = ?').run(id);
-        audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id } });
-      });
-      remove();
-      const message = productDeleted
-        ? 'Special Deals-only product deleted with its deal, unsold keys and warranty settings.'
-        : hiddenForHistory
-          ? 'Removed from Special Deals. This Special Deals-only product has order history, so it was hidden from the storefront instead of deleted.'
-          : 'Removed from Special Deals. The product remains in Marketplace with its keys and warranty unchanged.';
-      res.json({ ok: true, product_id: existing.product_id, product_deleted: productDeleted, hidden_for_history: hiddenForHistory, message });
-    } catch (e) { next(e); }
-  });
+        await db.prepare('DELETE FROM products WHERE id = ?').run(existing.product_id);
+        productDeleted = true;
+        await audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id, special_only: true, product_deleted: true } });
+        await audit(db, req, 'PRODUCT_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { name: existing.name, special_only: true } });
+        return;
+      }
+      await db.prepare('DELETE FROM special_deals WHERE id = ?').run(id);
+      await audit(db, req, 'DEAL_DELETE', { target: 'PRODUCT:' + existing.product_id, details: { deal_id: id, product_id: existing.product_id } });
+    });
+    await remove();
+    const message = productDeleted
+      ? 'Special Deals-only product deleted with its deal, unsold keys and warranty settings.'
+      : hiddenForHistory
+        ? 'Removed from Special Deals. This Special Deals-only product has order history, so it was hidden from the storefront instead of deleted.'
+        : 'Removed from Special Deals. The product remains in Marketplace with its keys and warranty unchanged.';
+    res.json({ ok: true, product_id: existing.product_id, product_deleted: productDeleted, hidden_for_history: hiddenForHistory, message });
+  }));
 
   return router;
 }

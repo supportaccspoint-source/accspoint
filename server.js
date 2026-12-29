@@ -6,11 +6,8 @@ const helmet = require('helmet');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
 
-// Bootstrap DB (creates schema + demo seed on first run, generates .env SESSION_SECRET if missing).
+// Database access (PostgreSQL / Neon). initDb() runs in start() and in the test harness.
 const { db, initDb } = require('./db/init');
-initDb();
-const SESSION_SECRET = process.env.SESSION_SECRET;
-if (!SESSION_SECRET) throw new Error('SESSION_SECRET could not be initialised.');
 
 const { makeAuth } = require('./lib/auth');
 const { makeSettings } = require('./lib/settings');
@@ -24,6 +21,8 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 
 function createApp() {
+  const SESSION_SECRET = process.env.SESSION_SECRET;
+  if (!SESSION_SECRET) throw new Error('SESSION_SECRET could not be initialised.');
   const app = express();
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
@@ -152,7 +151,8 @@ function createApp() {
       status = 413; message = 'Request body is too large.';
     } else if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
       status = 400; message = 'Invalid JSON body.';
-    } else if (err.code && String(err.code).startsWith('SQLITE_CONSTRAINT')) {
+    } else if (err.code === '23505' || err.code === '23503' || err.code === '23514' || err.code === '23502') {
+      // PostgreSQL: unique, foreign key, check and not-null violations.
       status = 409; message = 'That action conflicts with existing data.';
     }
     if (status >= 500) {
@@ -172,13 +172,15 @@ function createApp() {
 }
 
 let server = null;
-if (require.main === module) {
+
+async function start() {
+  // Creates the schema, seeds demo data on an empty database and generates .env SESSION_SECRET if missing.
+  await initDb();
   const app = createApp();
   const PORT = parseInt(process.env.PORT, 10) || 3000;
   server = app.listen(PORT, () => {
     console.log('AccsPoint running at http://localhost:' + PORT);
-    console.log('Demo buyer: demo@accspoint.io / ' + (process.env.DEMO_PASSWORD || 'Demo!2026'));
-    console.log('Admin:      admin@accspoint.io / ' + (process.env.ADMIN_PASSWORD || 'Admin!2026'));
+    console.log('Database: PostgreSQL schema ' + db.schema);
   });
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {
@@ -189,11 +191,19 @@ if (require.main === module) {
     throw err;
   });
   const shutdown = () => {
-    if (server) server.close(() => { try { db.close(); } catch (_) {} process.exit(0); });
+    if (server) server.close(async () => { try { await db.close(); } catch (_) {} process.exit(0); });
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  return server;
 }
 
-module.exports = { createApp };
+if (require.main === module) {
+  start().catch((err) => {
+    console.error('[startup]', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { createApp, start };
