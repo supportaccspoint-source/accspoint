@@ -11,13 +11,13 @@ function makeCatalogRouter({ db }) {
 
   // ======================= UPLOADS =======================
   router.post('/upload', (req, res, next) => {
-    upload.single('file')(req, res, (err) => {
+    upload.single('file')(req, res, async (err) => {
       if (err) return next(new HttpError(400, err.code === 'LIMIT_FILE_SIZE' ? 'File is too large.' : (err.message || 'Upload failed.')));
       try {
         const type = String((req.query || {}).type || 'image');
         if (!req.file) throw new HttpError(400, 'No file uploaded. Choose a file first.');
         if (type === 'image') {
-          const out = saveImage(req.file);
+          const out = await saveImage(req.file, db);
           return res.status(201).json({ url: out.url, mime: out.mime, size: out.size });
         }
         if (type === 'keys' || type === 'text') {

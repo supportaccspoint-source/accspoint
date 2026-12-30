@@ -28,7 +28,8 @@
     "helmet": "^8.1.0",
     "multer": "^2.0.1",
     "nodemailer": "^11.4.1",
-    "pg": "^8.16.3"
+    "pg": "^8.16.3",
+    "serverless-http": "^3.2.0"
   },
   "devDependencies": {
     "better-sqlite3": "^12.2.0",

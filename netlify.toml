@@ -1,0 +1,15 @@
+# Netlify configuration: static assets from /public, everything else handled by the Express app.
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  # The app shell, fonts and other assets are read by the function at runtime.
+  included_files = ["public/**"]
+
+# Static files (js, css, fonts, logos) are served directly; every other path goes to the app.
+[[redirects]]
+  from = "/*"
+  to = "/.netlify/functions/index"
+  status = 200
+  force = false

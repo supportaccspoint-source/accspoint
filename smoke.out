@@ -398,7 +398,7 @@
   ok   replacement creates a TKT ticket
   ok   second warranty request returns existing ticket [200]
   ok   existing flag set [true]
-  ok   same ticket code returned [TKT-455]
+  ok   same ticket code returned [TKT-319]
   ok   refunded order cannot be replaced by customer [400]
   ok   customer cannot request replacement on someone else order [404]
 
@@ -646,8 +646,8 @@
   ok   storefront config exposes new top bar immediately [Smoke sale live now]
   ok   top bar enabled in public config [true]
   ok   save image top bar → 200 [200]
-  ok   top bar image URL saved [/uploads/img_1798565130321_b425f558b15a274e.png]
-  ok   public config returns banner image [/uploads/img_1798565130321_b425f558b15a274e.png]
+  ok   top bar image URL saved [/uploads/img_1798608842428_7ba9e2433e2580a5.png]
+  ok   public config returns banner image [/uploads/img_1798608842428_7ba9e2433e2580a5.png]
   ok   enabling popup without title rejected [400]
   ok   save community popup → 200 [200]
   ok   popup title saved [Smoke Community]
@@ -848,7 +848,7 @@ real support.]
   ok   content: public footer brand updated [AccsPoint Labs]
   ok   content: public footer description updated [Managed footer description]
   ok   content: footer description disable flag persisted [false]
-  ok   content: footer logo URL persisted [/uploads/img_1798565399233_9367fc715bae48c9.png]
+  ok   content: footer logo URL persisted [/uploads/img_1798609114008_b89976b0ef63218e.png]
   ok   content: save social links → 200 [200]
   ok   content: all 8 social links persisted [8]
   ok   content: Telegram social persisted
@@ -958,9 +958,9 @@ real support.]
   ok   content: expiry is purchase date + 730 days (not current date + something else) [730]
   ok   content: order purchase_date matches actual purchase time
   ok   content: orders.warranty_until persisted
-  ok   content: persisted warranty_until matches resolved expiry [2028-12-28T17:30:57.355Z]
+  ok   content: persisted warranty_until matches resolved expiry [2028-12-29T05:39:33.737Z]
   ok   content: persisted warranty expiry derived from purchase date + product duration
-  ok   content: order warranty message contains computed expiry date [contains Dec 28, 2028]
+  ok   content: order warranty message contains computed expiry date [contains Dec 29, 2028]
   ok   content: order warranty message contains duration [contains 2 Years]
   ok   content: order warranty message contains customer_name [contains Test Buyer QA]
   ok   content: fetch purchased order → 200 [200]
@@ -1283,4 +1283,3 @@ real support.]
 ==================================================
 Passed: 1244   Failed: 0
 All smoke tests passed.
-EXIT=0

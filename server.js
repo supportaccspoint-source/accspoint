@@ -7,7 +7,8 @@ const compression = require('compression');
 const cookieParser = require('cookie-parser');
 
 // Database access (PostgreSQL / Neon). initDb() runs in start() and in the test harness.
-const { db, initDb } = require('./db/init');
+const { db, initDb, ensureDbReady } = require('./db/init');
+const { loadImage } = require('./lib/upload');
 
 const { makeAuth } = require('./lib/auth');
 const { makeSettings } = require('./lib/settings');
@@ -17,8 +18,22 @@ const { makeUserRouter } = require('./routes/user');
 const { makeAdminRouter } = require('./routes/admin');
 const { makeChatRouter } = require('./routes/chat');
 
-const PUBLIC_DIR = path.join(__dirname, 'public');
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
+// Locates the public directory at runtime. Serverless bundlers (Vercel / Netlify) move/rename the
+// bundle, so walk up from __dirname until public/index.html is found instead of trusting one path.
+function findPublicDir() {
+  const candidates = [
+    process.env.PUBLIC_DIR,
+    path.join(__dirname, 'public'),
+    path.join(__dirname, '..', 'public'),
+    path.join(__dirname, '..', '..', 'public')
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try { if (fs.existsSync(path.join(c, 'index.html'))) return c; } catch (_) {}
+  }
+  return path.join(__dirname, 'public');
+}
+const fs = require('fs');
+const PUBLIC_DIR = findPublicDir();
 
 function createApp() {
   const SESSION_SECRET = process.env.SESSION_SECRET;
@@ -66,7 +81,18 @@ function createApp() {
       if (/\.(js|css)$/i.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
     }
   }));
-  app.use('/uploads', express.static(UPLOAD_DIR, { index: false, maxAge: '7d', dotfiles: 'deny' }));
+  // Uploaded images: disk cache first, then the PostgreSQL `uploads` table (serverless hosts have no
+  // persistent disk, so the database is the source of truth there).
+  const extOf = (mime) => ({ 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' }[mime] || '');
+  app.get('/uploads/:name', async (req, res, next) => {
+    const name = String(req.params.name || '');
+    if (!/^img_[A-Za-z0-9_]+\.(png|jpe?g|gif|webp)$/.test(name)) return res.status(404).type('text/plain').send('Not found');
+    const img = await loadImage(db, name);
+    if (!img) return res.status(404).type('text/plain').send('Not found');
+    res.set('Cache-Control', 'public, max-age=604800, immutable');
+    res.type(String(img.mime || ('image/' + extOf(path.extname(name).slice(1))) || 'application/octet-stream').replace('image/jpg', 'image/jpeg'));
+    res.send(img.data);
+  });
 
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: false, limit: '200kb' }));
@@ -206,4 +232,15 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createApp, start };
+module.exports = { createApp, start, db };
+
+// Serverless hosts (Vercel / Netlify) import this instead of calling start(): the Express app is
+// built once per cold start, after the database is confirmed ready.
+let appPromise = null;
+function getApp() {
+  if (!appPromise) {
+    appPromise = ensureDbReady().then(() => createApp()).catch((err) => { appPromise = null; throw err; });
+  }
+  return appPromise;
+}
+module.exports.getApp = getApp;

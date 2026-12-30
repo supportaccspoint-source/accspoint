@@ -142,7 +142,21 @@ async function closeDb() {
   await db.close();
 }
 
-module.exports = { db, PG_SCHEMA, initDb, seedDatabase, closeDb, resetSchema, tableExists };
+// Serverless entry point (Vercel / Netlify): every cold start shares this promise. An already
+// provisioned database costs a single catalog lookup; a fresh one gets the full schema + seed.
+let readyPromise = null;
+function ensureDbReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      if (await tableExists('users')) return db;
+      await initDb({ verbose: true });
+      return db;
+    })().catch((err) => { readyPromise = null; throw err; });
+  }
+  return readyPromise;
+}
+
+module.exports = { db, PG_SCHEMA, initDb, ensureDbReady, seedDatabase, closeDb, resetSchema, tableExists };
 
 if (require.main === module) {
   (async () => {
