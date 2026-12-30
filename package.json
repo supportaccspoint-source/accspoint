@@ -15,7 +15,7 @@
     "test": "node scripts/smoke-test.js"
   },
   "engines": {
-    "node": ">=18.18"
+    "node": ">=20.0.0 <27"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
@@ -32,13 +32,9 @@
     "serverless-http": "^3.2.0"
   },
   "devDependencies": {
-    "better-sqlite3": "^12.2.0",
     "chart.js": "^4.4.9",
     "lucide": "^0.460.0",
     "qrcode-generator": "^1.4.4",
     "tailwindcss": "^3.4.17"
-  },
-  "allowScripts": {
-    "better-sqlite3@12.11.1": true
   }
 }

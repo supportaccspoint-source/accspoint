@@ -42,7 +42,13 @@ if (!/^[a-z_][a-z0-9_]*$/i.test(SCHEMA)) {
 // db/pg.js reads ACCS_PG_SCHEMA when it loads, so set it before the require below.
 process.env.ACCS_PG_SCHEMA = SCHEMA;
 
-const Database = require('better-sqlite3');
+let Database;
+try {
+  Database = require('better-sqlite3');
+} catch (err) {
+  console.error('The SQLite migration needs the optional "better-sqlite3" package. Install it with: npm install --no-save better-sqlite3');
+  process.exit(1);
+}
 const { db } = require('../db/pg');
 const SCHEMA_SQL = require('../db/schema');
 

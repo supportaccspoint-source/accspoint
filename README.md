@@ -8,7 +8,7 @@ crypto deposit wizard and admin console is backed by real APIs and PostgreSQL ta
 
 ## Quick start
 
-Requirements: **Node.js 18.18+** (tested on Node 24), npm and a PostgreSQL database (Neon).
+Requirements: **Node.js 20–26** (Node 22 recommended; see `.nvmrc`), npm and a PostgreSQL database (Neon).
 
 ```bash
 npm install          # installs runtime + dev dependencies
@@ -236,9 +236,11 @@ run again safely) into Neon.
 ```bash
 # 1. Put the Neon connection string in .env
 #    DATABASE_URL=postgresql://...neon.tech/neondb?sslmode=require
-# 2. Copy a backup and inspect what would be copied (no writes)
+# 2. Install the legacy SQLite reader locally (not needed at runtime or on Vercel/Netlify)
+npm install --no-save better-sqlite3
+# 3. Copy a backup and inspect what would be copied (no writes)
 npm run migrate -- --dry-run
-# 3. Copy the rows and verify
+# 4. Copy the rows and verify
 npm run migrate
 ```
 
